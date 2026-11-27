@@ -53,9 +53,11 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun FanYueTheme(dark: Boolean, content: @Composable () -> Unit) {
     val colors = if (dark) darkColorScheme(
-        primary = Color(0xFF9FC6FF), background = Color(0xFF101114), surface = Color(0xFF17191E)
+        primary = Color(0xFFFF6B6B), background = Color(0xFF121212), surface = Color(0xFF1C1C1E),
+        surfaceVariant = Color(0xFF262629)
     ) else lightColorScheme(
-        primary = Color(0xFF2F6BD8), background = Color(0xFFF7F8FA), surface = Color(0xFFFFFFFF)
+        primary = Color(0xFFFF4D4F), background = Color(0xFFFFFFFF), surface = Color(0xFFFFFFFF),
+        surfaceVariant = Color(0xFFF4F5F7)
     )
     MaterialTheme(colorScheme = colors, content = content)
 }
@@ -147,9 +149,9 @@ fun AppRoot(prefs: Prefs) {
         bottomBar = {
             if (state.detail == null) NavigationBar {
                 val items = listOf(
-                    Triple("书架", Icons.Filled.MenuBook, 0),
-                    Triple("搜索", Icons.Filled.Search, 1),
-                    Triple("排行", Icons.Filled.LocalFireDepartment, 2),
+                    Triple("首页", Icons.Filled.Home, 0),
+                    Triple("榜单", Icons.Filled.LocalFireDepartment, 1),
+                    Triple("书架", Icons.Filled.MenuBook, 2),
                     Triple("我的", Icons.Filled.Person, 3)
                 )
                 items.forEach { (label, icon, idx) ->
@@ -210,12 +212,38 @@ fun AppRoot(prefs: Prefs) {
                     }
                 })
             } else when (state.tab) {
-                0 -> LibraryScreen(shelf, onOpen = { b ->
+                0 -> HomeScreen(onOpen = { id ->
+                    scope.launch {
+                        busy = "读取详情"
+                        val d = runCatching { Fanqie.detail(id) }.getOrNull()
+                        busy = null
+                        if (d != null) state = state.copy(detail = d) else toast("详情读取失败，检查网络")
+                    }
+                }, setBusy = { busy = it }, onSearch = { state = state.copy(tab = 4) })
+                1 -> RankScreen(onOpen = { id ->
+                    scope.launch {
+                        busy = "读取详情"
+                        val d = runCatching { Fanqie.detail(id) }.getOrNull()
+                        busy = null
+                        if (d != null) state = state.copy(detail = d) else toast("详情读取失败")
+                    }
+                }, setBusy = { busy = it })
+                2 -> LibraryScreen(shelf, onOpen = { b ->
                     state = state.copy(readerBook = b, readerIndex = b.lastChapter)
                 }, onRemove = { b ->
                     shelf.remove(b); Store.save(ctx, shelf); toast("已移出书架")
                 })
-                1 -> SearchScreen(searchQuery, { searchQuery = it }, results, searched, busy, onSearch = {
+                3 -> MineScreen(
+                    prefs = prefs, ctx = ctx, toast = ::toast,
+                    onClear = { shelf.clear(); Store.save(ctx, shelf); toast("书架已清空") },
+                    loggedIn = Fanqie.cookie.isNotBlank(),
+                    onLogin = { state = state.copy(login = true) },
+                    onLogout = {
+                        clearCookie(); prefs.cookie = ""
+                        toast("已退出番茄账号")
+                    }
+                )
+                4 -> SearchScreen(searchQuery, { searchQuery = it }, results, searched, busy, onSearch = {
                     val directId = Regex("(\\d{15,19})").find(searchQuery)?.groupValues?.get(1)
                     if (directId != null) {
                         scope.launch {
@@ -236,25 +264,7 @@ fun AppRoot(prefs: Prefs) {
                         busy = null
                         if (d != null) state = state.copy(detail = d) else toast("详情读取失败，检查网络")
                     }
-                })
-                2 -> RankScreen(onOpen = { id ->
-                    scope.launch {
-                        busy = "读取详情"
-                        val d = runCatching { Fanqie.detail(id) }.getOrNull()
-                        busy = null
-                        if (d != null) state = state.copy(detail = d) else toast("详情读取失败")
-                    }
-                }, setBusy = { busy = it })
-                3 -> MineScreen(
-                    prefs = prefs, ctx = ctx, toast = ::toast,
-                    onClear = { shelf.clear(); Store.save(ctx, shelf); toast("书架已清空") },
-                    loggedIn = Fanqie.cookie.isNotBlank(),
-                    onLogin = { state = state.copy(login = true) },
-                    onLogout = {
-                        clearCookie(); prefs.cookie = ""
-                        toast("已退出番茄账号")
-                    }
-                )
+                }, onBack = { state = state.copy(tab = 0) })
             }
             if (busy != null) {
                 Surface(Modifier.align(Alignment.BottomCenter).padding(16.dp), shape = RoundedCornerShape(24.dp),
@@ -328,8 +338,12 @@ fun EmptyHint(icon: androidx.compose.ui.graphics.vector.ImageVector, title: Stri
 }
 
 @Composable
-fun SearchScreen(q: String, onQ: (String) -> Unit, results: List<SearchItem>, searched: Boolean, busy: String?, onSearch: () -> Unit, onOpen: (SearchItem) -> Unit) {
+fun SearchScreen(q: String, onQ: (String) -> Unit, results: List<SearchItem>, searched: Boolean, busy: String?, onSearch: () -> Unit, onOpen: (SearchItem) -> Unit, onBack: () -> Unit) {
     Column(Modifier.fillMaxSize().padding(12.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = onBack) { Icon(Icons.Filled.ArrowBack, "返回") }
+            Text("搜索", fontWeight = FontWeight.SemiBold)
+        }
         OutlinedTextField(
             value = q, onValueChange = onQ, singleLine = true, modifier = Modifier.fillMaxWidth(),
             placeholder = { Text("书名 / 作者，或粘贴书籍链接") },
@@ -723,4 +737,78 @@ suspend fun exportTxt(ctx: Context, d: BookDetail): String = withContext(Dispatc
     val out = File(outDir, d.name.replace("/", "_") + ".txt")
     out.writeText(sb.toString())
     "已导出 TXT：Download/番阅/${out.name}（${cached.size} 章）"
+}
+
+/** 首页：搜索入口 + 推荐榜书目（番茄风格纵向列表） */
+@Composable
+fun HomeScreen(onOpen: (String) -> Unit, setBusy: (String?) -> Unit, onSearch: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    var list by remember { mutableStateOf<List<Fanqie.RankBook>>(emptyList()) }
+    var err by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(Unit) {
+        setBusy("加载推荐")
+        val g = runCatching { Fanqie.ranks() }.getOrDefault(emptyList())
+        list = g.firstOrNull()?.second.orEmpty()
+        setBusy(null)
+        if (list.isEmpty()) err = "推荐接口没返回数据，下拉重试"
+    }
+    Column(Modifier.fillMaxSize()) {
+        Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Surface(onClick = onSearch, shape = RoundedCornerShape(24.dp), color = MaterialTheme.colorScheme.surfaceVariant,
+                modifier = Modifier.weight(1f).height(44.dp)) {
+                Row(Modifier.padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Filled.Search, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Spacer(Modifier.width(8.dp))
+                    Text("搜书名、作者，或粘贴书籍链接", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            Spacer(Modifier.width(8.dp))
+            TextButton(onClick = onSearch) { Text("搜索") }
+        }
+        if (list.isEmpty()) {
+            Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(err ?: "加载中…", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.height(12.dp))
+                OutlinedButton(onClick = {
+                    scope.launch {
+                        setBusy("加载推荐")
+                        list = runCatching { Fanqie.ranks() }.getOrDefault(emptyList()).firstOrNull()?.second.orEmpty()
+                        setBusy(null)
+                        err = if (list.isEmpty()) "还是没有数据，去「我的」跑一次网络自检" else null
+                    }
+                }) { Text("重试") }
+            }
+        } else {
+            LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                item {
+                    Row(Modifier.padding(vertical = 8.dp)) {
+                        Text("热门推荐", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                    }
+                }
+                itemsIndexed(list) { i, b -> BookRow(i + 1, b, onOpen) }
+            }
+        }
+    }
+}
+
+@Composable
+fun BookRow(rank: Int, b: Fanqie.RankBook, onOpen: (String) -> Unit) {
+    Row(Modifier.fillMaxWidth().clickable { onOpen(b.bookId) }.padding(vertical = 8.dp)) {
+        Text("$rank", Modifier.width(22.dp).padding(top = 6.dp), fontSize = 13.sp,
+            fontWeight = FontWeight.Bold, color = if (rank <= 3) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline)
+        Box(Modifier.size(56.dp, 76.dp).clip(RoundedCornerShape(8.dp)).background(MaterialTheme.colorScheme.surfaceVariant)) {
+            if (b.cover.isNotBlank()) AsyncImage(model = b.cover, contentDescription = b.name, modifier = Modifier.fillMaxSize())
+        }
+        Spacer(Modifier.width(10.dp))
+        Column(Modifier.weight(1f).padding(top = 2.dp)) {
+            Text(b.name, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Spacer(Modifier.height(3.dp))
+            Text(b.author, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+            Spacer(Modifier.height(3.dp))
+            Text(listOfNotNull(b.category, b.score.takeIf { it.isNotBlank() && it != "0" }?.let { "★$it" }, b.words)
+                .joinToString(" · "), fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+        }
+    }
+    HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f))
 }
