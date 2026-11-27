@@ -20,6 +20,8 @@ data class BookDetail(
 data class ChapterContent(val html: String, val fontUrl: String?, val locked: Boolean = false)
 
 object Fanqie {
+    /** 登录后写入的 Cookie，所有请求自动携带 */
+    @Volatile var cookie: String = ""
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
@@ -32,18 +34,21 @@ object Fanqie {
 
     suspend fun get(url: String, referer: String = "https://fanqienovel.com/"): String =
         withContext(Dispatchers.IO) {
-            val req = Request.Builder().url(url)
+            val b = Request.Builder().url(url)
                 .header("User-Agent", UA)
                 .header("Referer", referer)
                 .header("Accept-Language", "zh-CN,zh;q=0.9")
-                .get().build()
+            if (cookie.isNotBlank()) b.header("Cookie", cookie)
+            val req = b.get().build()
             client.newCall(req).execute().use { resp ->
                 resp.body?.string().orEmpty()
             }
         }
 
     suspend fun getBytes(url: String): ByteArray = withContext(Dispatchers.IO) {
-        val req = Request.Builder().url(url).header("User-Agent", UA).get().build()
+        val b = Request.Builder().url(url).header("User-Agent", UA)
+        if (cookie.isNotBlank()) b.header("Cookie", cookie)
+        val req = b.get().build()
         client.newCall(req).execute().use { it.body?.bytes() ?: ByteArray(0) }
     }
 
@@ -204,6 +209,7 @@ object Fanqie {
             val s = search("剑来")
             sb.append("搜索: ").append(if (s.isNotEmpty()) "OK (${s.size} 条)" else "无结果（可能被限流/需登录）").append('\n')
         }.onFailure { sb.append("诊断异常: ").append(it.message).append('\n') }
+        sb.append("登录态: ").append(if (cookie.isNotBlank()) "已带 Cookie (${cookie.length} 字符)" else "未登录").append('\n')
         sb.append("网络: ").append(Network.state(ctx))
         return sb.toString()
     }

@@ -74,6 +74,9 @@ class Prefs(ctx: Context) {
     var lineHeight: Float
         get() = sp.getFloat("lineHeight", 1.7f)
         set(v) = sp.edit().putFloat("lineHeight", v).apply()
+    var cookie: String
+        get() = sp.getString("cookie", "").orEmpty()
+        set(v) = sp.edit().putString("cookie", v).apply()
     var lastExport: String?
         get() = sp.getString("lastExport", null)
         set(v) = sp.edit().putString("lastExport", v).apply()

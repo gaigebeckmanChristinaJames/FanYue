@@ -64,6 +64,7 @@ private data class UiState(
     val detail: BookDetail? = null,
     val readerBook: ShelfBook? = null,
     val readerIndex: Int = 0,
+    val login: Boolean = false,
     val toast: String? = null
 )
 
@@ -72,6 +73,7 @@ private data class UiState(
 fun AppRoot(prefs: Prefs) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
+    Fanqie.cookie = prefs.cookie
     var state by remember { mutableStateOf(UiState()) }
     val shelf = remember { mutableStateListOf<ShelfBook>().also { it.addAll(Store.load(ctx)) } }
     var busy by remember { mutableStateOf<String?>(null) }
@@ -87,6 +89,15 @@ fun AppRoot(prefs: Prefs) {
         if (existing >= 0) shelf[existing] = shelf[existing].copy(chapters = d.chapters, chapterCount = d.chapters.size)
         else shelf.add(0, item)
         Store.save(ctx, shelf)
+    }
+
+    if (state.login) {
+        LoginScreen(onBack = { state = state.copy(login = false) }, onSaved = { c ->
+            prefs.cookie = c
+            Fanqie.cookie = c
+            state = state.copy(login = false, toast = "登录态已保存，重新打开书籍即可")
+        })
+        return
     }
 
     // 阅读器打开时进入全屏阅读界面
@@ -211,7 +222,16 @@ fun AppRoot(prefs: Prefs) {
                         if (d != null) state = state.copy(detail = d) else toast("详情读取失败")
                     }
                 }, setBusy = { busy = it })
-                3 -> MineScreen(prefs, ctx, ::toast, { shelf.clear(); Store.save(ctx, shelf); toast("书架已清空") })
+                3 -> MineScreen(
+                    prefs = prefs, ctx = ctx, toast = ::toast,
+                    onClear = { shelf.clear(); Store.save(ctx, shelf); toast("书架已清空") },
+                    loggedIn = Fanqie.cookie.isNotBlank(),
+                    onLogin = { state = state.copy(login = true) },
+                    onLogout = {
+                        clearCookie(); prefs.cookie = ""
+                        toast("已退出番茄账号")
+                    }
+                )
             }
             if (busy != null) {
                 Surface(Modifier.align(Alignment.BottomCenter).padding(16.dp), shape = RoundedCornerShape(24.dp),
@@ -376,12 +396,28 @@ fun RankScreen(busy: String?, onOpen: (String) -> Unit, setBusy: (String?) -> Un
 }
 
 @Composable
-fun MineScreen(prefs: Prefs, ctx: Context, toast: (String) -> Unit, onClear: () -> Unit) {
+fun MineScreen(prefs: Prefs, ctx: Context, toast: (String) -> Unit, onClear: () -> Unit,
+               loggedIn: Boolean, onLogin: () -> Unit, onLogout: () -> Unit) {
     val scope = rememberCoroutineScope()
     var font by remember { mutableStateOf(prefs.fontSize) }
     var dark by remember { mutableStateOf(prefs.dark) }
     var diag by remember { mutableStateOf<String?>(null) }
+    var loginState by remember { mutableStateOf(loggedIn) }
+    LaunchedEffect(loggedIn) { loginState = loggedIn }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
+        Text("番茄账号", fontWeight = FontWeight.SemiBold)
+        Spacer(Modifier.height(6.dp))
+        Card(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(14.dp)) {
+                Text(if (loginState) "已登录（请求已带 Cookie）" else "未登录：付费章只能读到预览", fontSize = 13.sp)
+                Spacer(Modifier.height(8.dp))
+                Row {
+                    if (!loginState) Button(onClick = onLogin, shape = RoundedCornerShape(12.dp)) { Text("登录番茄账号") }
+                    else OutlinedButton(onClick = { onLogout(); loginState = false }, shape = RoundedCornerShape(12.dp)) { Text("退出登录") }
+                }
+            }
+        }
+        Spacer(Modifier.height(16.dp))
         Text("阅读设置", fontWeight = FontWeight.SemiBold)
         Spacer(Modifier.height(8.dp))
         Text("字号 $font", fontSize = 13.sp)
