@@ -149,7 +149,7 @@ fun AppRoot(prefs: Prefs) {
                     if (shelf.none { it.bookId == d.bookId }) addToShelf(d)
                     val sb = shelf.first { it.bookId == d.bookId }
                     state = state.copy(readerBook = sb, readerIndex = i)
-                }, onDownloadAll = {
+                }, onAdd = { addToShelf(d); toast("已加入书架") }, onDownloadAll = {
                     scope.launch {
                         addToShelf(d)
                         val total = d.chapters.size
