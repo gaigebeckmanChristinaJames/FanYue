@@ -149,7 +149,7 @@ fun AppRoot(prefs: Prefs) {
                     if (shelf.none { it.bookId == d.bookId }) addToShelf(d)
                     val sb = shelf.first { it.bookId == d.bookId }
                     state = state.copy(readerBook = sb, readerIndex = i)
-                }, onAdd = { addToShelf(d); toast("已加入书架") }, onDownloadAll = {
+                }, onDownloadAll = {
                     scope.launch {
                         addToShelf(d)
                         val total = d.chapters.size
@@ -167,6 +167,13 @@ fun AppRoot(prefs: Prefs) {
                         busy = null
                         toast("已缓存 $total 章到本机")
                     }
+                }, onExport = {
+                    scope.launch {
+                        busy = "导出中"
+                        val r = runCatching { exportBook(ctx, d) }.getOrNull()
+                        busy = null
+                        toast(r ?: "导出失败：先缓存几章再导出")
+                    }
                 })
             } else when (state.tab) {
                 0 -> LibraryScreen(shelf, onOpen = { b ->
@@ -175,7 +182,15 @@ fun AppRoot(prefs: Prefs) {
                     shelf.remove(b); Store.save(ctx, shelf); toast("已移出书架")
                 })
                 1 -> SearchScreen(searchQuery, { searchQuery = it }, results, searched, busy, onSearch = {
-                    scope.launch {
+                    val directId = Regex("(\\d{15,19})").find(searchQuery)?.groupValues?.get(1)
+                    if (directId != null) {
+                        scope.launch {
+                            busy = "读取详情"
+                            val d = runCatching { Fanqie.detail(directId) }.getOrNull()
+                            busy = null
+                            if (d != null) state = state.copy(detail = d) else toast("这个书籍 ID 打不开，检查网络")
+                        }
+                    } else scope.launch {
                         busy = "搜索中"
                         results = runCatching { Fanqie.search(searchQuery) }.getOrDefault(emptyList())
                         searched = true; busy = null
@@ -398,7 +413,7 @@ fun MineScreen(prefs: Prefs, ctx: Context, toast: (String) -> Unit, onClear: () 
 }
 
 @Composable
-fun DetailScreen(d: BookDetail, busy: String?, onOpen: (Int) -> Unit, onAdd: () -> Unit, onDownloadAll: () -> Unit) {
+fun DetailScreen(d: BookDetail, busy: String?, onOpen: (Int) -> Unit, onAdd: () -> Unit, onDownloadAll: () -> Unit, onExport: () -> Unit) {
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.padding(16.dp)) {
             Box(Modifier.size(92.dp, 128.dp).clip(RoundedCornerShape(14.dp)).background(MaterialTheme.colorScheme.surfaceVariant)) {
@@ -424,6 +439,7 @@ fun DetailScreen(d: BookDetail, busy: String?, onOpen: (Int) -> Unit, onAdd: () 
         Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("目录", fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
             TextButton(onClick = onDownloadAll, enabled = busy == null) { Text(if (busy == null) "缓存全书" else busy) }
+            TextButton(onClick = onExport, enabled = busy == null) { Text("导出") }
         }
         HorizontalDivider()
         LazyColumn(Modifier.weight(1f)) {
@@ -522,4 +538,34 @@ fun ReaderScreen(book: ShelfBook, index: Int, prefs: Prefs, onIndex: (Int) -> Un
             }
         }
     }
+}
+
+/** 把已缓存的章节打包成一个自包含 HTML（内嵌番茄混淆字体，浏览器里显示正常） */
+suspend fun exportBook(ctx: Context, d: BookDetail): String? = withContext(Dispatchers.IO) {
+    val dir = Store.bookDir(ctx, d.bookId)
+    val cached = d.chapters.filter { Store.chapterFile(ctx, d.bookId, it.id).let { f -> f.exists() && f.length() > 100 } }
+    if (cached.isEmpty()) return@withContext null
+    val fontUrl = runCatching { File(dir, "font.txt").readText().trim() }.getOrNull()
+    val fontB64 = fontUrl?.let { u -> runCatching { Fanqie.getBytes(u) }.getOrNull() }
+        ?.takeIf { it.isNotEmpty() }
+        ?.let { android.util.Base64.encodeToString(it, android.util.Base64.NO_WRAP) }
+    val face = if (fontB64 != null) "@font-face{font-family:FP;src:url(data:font/woff2;base64,$fontB64) format('woff2');}" else ""
+    val sb = StringBuilder()
+    sb.append("<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>")
+    sb.append("<title>").append(d.name).append("</title><style>")
+    sb.append(face)
+    sb.append("body{font-family:FP,serif;max-width:760px;margin:0 auto;padding:16px;line-height:1.8;color:#222}")
+    sb.append("h1{text-align:center;font-size:22px}h2{font-size:15px;color:#666;margin-top:2em}")
+    sb.append("p{margin:0 0 .9em;text-indent:2em}img{max-width:100%}</style></head><body>")
+    sb.append("<h1>").append(d.name).append("</h1>")
+    for (c in cached) {
+        sb.append("<h2>").append(c.title.replace("<", "&lt;")).append("</h2>")
+        sb.append(Store.chapterFile(ctx, d.bookId, c.id).readText())
+    }
+    sb.append("</body></html>")
+    val outDir = File(ctx.getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS) ?: ctx.filesDir, "番阅")
+    outDir.mkdirs()
+    val out = File(outDir, d.name.replace("/", "_") + ".html")
+    out.writeText(sb.toString())
+    "已导出到 Download/Android/data/${ctx.packageName}/files/Download/番阅/${out.name}（${cached.size} 章）"
 }

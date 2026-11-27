@@ -17,7 +17,7 @@ data class BookDetail(
     val bookId: String, val name: String, val author: String, val cover: String,
     val intro: String, val chapters: List<Chapter>
 )
-data class ChapterContent(val html: String, val fontUrl: String?)
+data class ChapterContent(val html: String, val fontUrl: String?, val locked: Boolean = false)
 
 object Fanqie {
     private val client = OkHttpClient.Builder()
@@ -138,7 +138,7 @@ object Fanqie {
             val c = runCatching {
                 JSONObject(apiBody).optJSONObject("data")?.optString("content")
             }.getOrNull()
-            if (!c.isNullOrBlank()) return ChapterContent(c, null)
+            if (!c.isNullOrBlank()) return ChapterContent(c, null, false)
         }
 
         val html = get("https://fanqienovel.com/reader/$itemId")
@@ -148,11 +148,16 @@ object Fanqie {
             .find(html)?.groupValues?.get(1)
             ?: Regex("\"content\":\"(.*?)\",", RegexOption.DOT_MATCHES_ALL).find(html)?.groupValues?.get(1)
         val decoded = content?.let { unescapeJson(it) }.orEmpty()
+        val locked = Regex("\"isChapterLock\":true").containsMatchIn(html)
         val body = if (decoded.isBlank()) {
             val doc = Jsoup.parse(html)
             doc.selectFirst("article, .muye-reader-content, div[class*=content]")?.html().orEmpty()
         } else decoded
-        return ChapterContent(body, fontUrl)
+        val finalBody = if (locked && body.length < 1200) {
+            "<div style=\"margin:0 0 14px 0;padding:10px 12px;border-radius:10px;background:#FFF4D6;color:#8A6100;font-size:12px;line-height:1.5\">" +
+                "⚠ 本章为付费/锁定章节，网页端只给出预览片段（约 ${body.length} 字）。完整内容需在番茄客户端内阅读。</div>" + body
+        } else body
+        return ChapterContent(finalBody, fontUrl, locked)
     }
 
     private fun unescapeJson(s: String): String {
