@@ -32,6 +32,20 @@ object Fanqie {
         "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) " +
             "Chrome/120.0.0.0 Mobile Safari/537.36"
 
+    /** 番茄客户端 UA（移动端接口按它放行） */
+    const val APP_UA = "com.dragon.read/9050 (Linux; U; Android 13; zh_CN; Pixel 7; Build/TQ3A.230901.001)"
+    private const val APP_BASE = "https://api5-normal-lf.fqnovel.com"
+
+    suspend fun apiGet(url: String, referer: String = "https://novel.snssdk.com/"): String =
+        withContext(Dispatchers.IO) {
+            val b = Request.Builder().url(url)
+                .header("User-Agent", APP_UA)
+                .header("Referer", referer)
+                .header("Accept", "application/json")
+            if (cookie.isNotBlank()) b.header("Cookie", cookie)
+            client.newCall(b.get().build()).execute().use { it.body?.string().orEmpty() }
+        }
+
     suspend fun get(url: String, referer: String = "https://fanqienovel.com/"): String =
         withContext(Dispatchers.IO) {
             val b = Request.Builder().url(url)
@@ -55,6 +69,33 @@ object Fanqie {
     /** 搜索：先试官方搜索 API，失败返回空列表（由调用方提示） */
     suspend fun search(q: String): List<SearchItem> {
         val enc = java.net.URLEncoder.encode(q, "UTF-8")
+        // 1) 移动端搜索接口（现状可用，返回真实书库数据）
+        val appUrl = "https://novel.snssdk.com/api/novel/channel/homepage/search/search/v1/" +
+            "?aid=1967&q=$enc&version_code=9050&version_name=9.0.5"
+        val appBody = runCatching { apiGet(appUrl) }.getOrDefault("")
+        if (appBody.isNotBlank()) {
+            runCatching {
+                val arr = JSONObject(appBody).optJSONObject("data")?.optJSONArray("ret_data")
+                if (arr != null && arr.length() > 0) {
+                    val out = ArrayList<SearchItem>()
+                    for (i in 0 until arr.length()) {
+                        val o = arr.getJSONObject(i)
+                        val id = o.optString("book_id")
+                        if (id.isBlank()) continue
+                        out.add(
+                            SearchItem(
+                                id,
+                                o.optString("title"),
+                                o.optString("author"),
+                                o.optString("thumb_url").replace("\\u002F", "/"),
+                                buildIntro(o.optString("abstract"), o.optString("score"), o.optString("category"))
+                            )
+                        )
+                    }
+                    if (out.isNotEmpty()) return out
+                }
+            }
+        }
         val urls = listOf(
             "https://fanqienovel.com/api/author/search/search_book/v1?filter=127&query=$enc&query_type=0&page_count=20&page_index=0",
             "https://fanqienovel.com/api/author/search/search_book/v1?query=$enc&page_count=20&page_index=0"
@@ -78,6 +119,27 @@ object Fanqie {
                 SearchItem(it.bookId, it.name, it.author, it.cover, it.intro)
             }
         }.filterNotNull()
+    }
+
+    private fun buildIntro(abstract: String, score: String, category: String): String {
+        val head = listOfNotNull(
+            score.takeIf { it.isNotBlank() && it != "0" }?.let { "★ $it" },
+            category.takeIf { it.isNotBlank() }
+        ).joinToString(" · ")
+        return if (head.isBlank()) abstract else "$head\n$abstract"
+    }
+
+    /** 用 Cookie 查账号信息，失败返回 null */
+    suspend fun userInfo(): String? {
+        if (cookie.isBlank()) return null
+        val body = runCatching { apiGet("$APP_BASE/api/user/info/v2/reading/user/basic_info/get/v?aid=1967") }
+            .getOrDefault("")
+        if (body.isBlank()) return null
+        return runCatching {
+            val d = JSONObject(body).optJSONObject("data")
+            d?.optString("user_name")?.ifBlank { null }
+                ?: d?.optString("name")?.ifBlank { null }
+        }.getOrNull()
     }
 
     private fun parseSearchArray(arr: JSONArray): List<SearchItem> {

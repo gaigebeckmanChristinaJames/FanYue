@@ -105,7 +105,16 @@ fun AppRoot(prefs: Prefs) {
     if (rb != null) {
         ReaderScreen(
             book = rb, index = state.readerIndex, prefs = prefs,
-            onIndex = { i -> state = state.copy(readerIndex = i.coerceIn(0, rb.chapters.lastIndex)) },
+            onIndex = { i ->
+                val ni = i.coerceIn(0, rb.chapters.lastIndex)
+                state = state.copy(readerIndex = ni)
+                val pos = shelf.indexOfFirst { it.bookId == rb.bookId }
+                if (pos >= 0) {
+                    shelf[pos] = shelf[pos].copy(lastChapter = ni)
+                    rb.lastChapter = ni
+                    Store.save(ctx, shelf)
+                }
+            },
             onBack = { state = state.copy(readerBook = null) },
             onSaveProgress = { i -> Store.save(ctx, shelf) },
             toast = ::toast
@@ -164,11 +173,15 @@ fun AppRoot(prefs: Prefs) {
                     scope.launch {
                         addToShelf(d)
                         val total = d.chapters.size
+                        var ok = 0
                         for ((i, ch) in d.chapters.withIndex()) {
-                            busy = "下载中 ${i + 1}/$total"
+                            busy = "下载中 ${i + 1}/$total（${((i * 100) / total)}%）"
                             val f = Store.chapterFile(ctx, d.bookId, ch.id)
-                            if (f.exists() && f.length() > 100) continue
-                            val c = runCatching { Fanqie.chapter(ch.id) }.getOrNull() ?: continue
+                            if (f.exists() && f.length() > 100) { ok++; continue }
+                            var c: ChapterContent? = null
+                            repeat(2) { attempt -> if (c == null) { c = runCatching { Fanqie.chapter(ch.id) }.getOrNull() } }
+                            if (c == null) continue
+                            ok++
                             withContext(Dispatchers.IO) { f.writeText(c.html) }
                             if (c.fontUrl != null) {
                                 val ff = File(Store.bookDir(ctx, d.bookId), "font.txt")
@@ -176,12 +189,12 @@ fun AppRoot(prefs: Prefs) {
                             }
                         }
                         busy = null
-                        toast("已缓存 $total 章到本机")
+                        toast("已缓存 $ok/$total 章到本机")
                     }
-                }, onExport = {
+                }, onExport = { epub ->
                     scope.launch {
                         busy = "导出中"
-                        val r = runCatching { exportBook(ctx, d) }.getOrNull()
+                        val r = runCatching { if (epub) exportEpub(ctx, d) else exportBook(ctx, d) }.getOrNull()
                         busy = null
                         toast(r ?: "导出失败：先缓存几章再导出")
                     }
@@ -449,7 +462,15 @@ fun MineScreen(prefs: Prefs, ctx: Context, toast: (String) -> Unit, onClear: () 
 }
 
 @Composable
-fun DetailScreen(d: BookDetail, busy: String?, onOpen: (Int) -> Unit, onAdd: () -> Unit, onDownloadAll: () -> Unit, onExport: () -> Unit) {
+fun DetailScreen(d: BookDetail, busy: String?, onOpen: (Int) -> Unit, onAdd: () -> Unit, onDownloadAll: () -> Unit, onExport: (Boolean) -> Unit) {
+    val ctx = LocalContext.current
+    var showExport by remember { mutableStateOf(false) }
+    if (showExport) {
+        AlertDialog(onDismissRequest = { showExport = false }, title = { Text("导出格式") },
+            text = { Text("HTML：内嵌番茄字体，任何浏览器打开字形正确。\nEPUB：适合放进阅读器，同样内嵌字体。") },
+            confirmButton = { TextButton(onClick = { showExport = false; onExport(true) }) { Text("EPUB") } },
+            dismissButton = { TextButton(onClick = { showExport = false; onExport(false) }) { Text("HTML") } })
+    }
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.padding(16.dp)) {
             Box(Modifier.size(92.dp, 128.dp).clip(RoundedCornerShape(14.dp)).background(MaterialTheme.colorScheme.surfaceVariant)) {
@@ -475,13 +496,15 @@ fun DetailScreen(d: BookDetail, busy: String?, onOpen: (Int) -> Unit, onAdd: () 
         Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("目录", fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
             TextButton(onClick = onDownloadAll, enabled = busy == null) { Text(if (busy == null) "缓存全书" else busy) }
-            TextButton(onClick = onExport, enabled = busy == null) { Text("导出") }
+            TextButton(onClick = { showExport = true }, enabled = busy == null) { Text("导出") }
         }
         HorizontalDivider()
         LazyColumn(Modifier.weight(1f)) {
             itemsIndexed(d.chapters) { i, c ->
-                Row(Modifier.fillMaxWidth().clickable { onOpen(i) }.padding(horizontal = 16.dp, vertical = 12.dp)) {
-                    Text(c.title, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 14.sp)
+                val cached = Store.chapterFile(ctx, d.bookId, c.id).let { it.exists() && it.length() > 100 }
+                Row(Modifier.fillMaxWidth().clickable { onOpen(i) }.padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(c.title, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 14.sp, modifier = Modifier.weight(1f))
+                    if (cached) Icon(Icons.Filled.DownloadDone, null, Modifier.size(14.dp), tint = MaterialTheme.colorScheme.primary)
                 }
                 HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
             }
@@ -604,4 +627,70 @@ suspend fun exportBook(ctx: Context, d: BookDetail): String? = withContext(Dispa
     val out = File(outDir, d.name.replace("/", "_") + ".html")
     out.writeText(sb.toString())
     "已导出到 Download/Android/data/${ctx.packageName}/files/Download/番阅/${out.name}（${cached.size} 章）"
+}
+
+/** 打包 EPUB：章节 + 内嵌番茄字体，阅读器里字形正确 */
+suspend fun exportEpub(ctx: Context, d: BookDetail): String? = withContext(Dispatchers.IO) {
+    val dir = Store.bookDir(ctx, d.bookId)
+    val cached = d.chapters.filter { Store.chapterFile(ctx, d.bookId, it.id).let { f -> f.exists() && f.length() > 100 } }
+    if (cached.isEmpty()) return@withContext null
+    val fontBytes = runCatching {
+        val u = File(dir, "font.txt").readText().trim()
+        Fanqie.getBytes(u)
+    }.getOrNull()?.takeIf { it.isNotEmpty() }
+
+    val outDir = File(ctx.getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS) ?: ctx.filesDir, "番阅")
+    outDir.mkdirs()
+    val out = File(outDir, d.name.replace("/", "_") + ".epub")
+    java.util.zip.ZipOutputStream(out.outputStream().buffered()).use { zip ->
+        // mimetype 必须第一个、不压缩
+        val mime = "application/epub+zip".toByteArray()
+        val crc = java.util.zip.CRC32().apply { update(mime) }.value
+        zip.putNextEntry(java.util.zip.ZipEntry("mimetype").apply {
+            method = java.util.zip.ZipEntry.STORED; size = mime.size.toLong(); this.crc = crc
+        })
+        zip.write(mime); zip.closeEntry()
+        fun text(name: String, content: String) {
+            zip.putNextEntry(java.util.zip.ZipEntry(name)); zip.write(content.toByteArray(Charsets.UTF_8)); zip.closeEntry()
+        }
+        text("META-INF/container.xml", """<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>""")
+
+        val items = StringBuilder()
+        val navs = StringBuilder()
+        val files = StringBuilder()
+        for ((i, c) in cached.withIndex()) {
+            val name = "ch$i.xhtml"
+            val raw = Store.chapterFile(ctx, d.bookId, c.id).readText()
+            text("OEBPS/$name", """<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml"><head><meta charset="utf-8"/><title>${c.title.replace("<", "&lt;")}</title>
+<link rel="stylesheet" type="text/css" href="style.css"/></head><body><h2>${c.title.replace("<", "&lt;")}</h2>$raw</body></html>""")
+            items.append("<item id=\"ch$i\" href=\"$name\" media-type=\"application/xhtml+xml\"/>\n")
+            navs.append("<li><a href=\"$name\">${c.title.replace("<", "&lt;")}</a></li>\n")
+            files.append("<itemref idref=\"ch$i\"/>\n")
+        }
+        if (fontBytes != null) {
+            zip.putNextEntry(java.util.zip.ZipEntry("OEBPS/font.woff2")); zip.write(fontBytes); zip.closeEntry()
+            items.append("<item id=\"font\" href=\"font.woff2\" media-type=\"font/woff2\"/>\n")
+        }
+        text("OEBPS/style.css", "@font-face{font-family:FP;src:url(font.woff2) format('woff2');}" +
+            "body{font-family:FP,serif;line-height:1.8;margin:1em}p{margin:0 0 .9em;text-indent:2em}h2{font-size:1.1em;margin:1.6em 0 .6em}")
+        text("OEBPS/nav.xhtml", """<?xml version="1.0" encoding="UTF-8"?>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><meta charset="utf-8"/><title>目录</title></head>
+<body><nav epub:type="toc"><h1>${d.name.replace("<", "&lt;")}</h1><ul>
+$navs</ul></nav></body></html>""")
+        text("OEBPS/content.opf", """<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="bookid">
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+<dc:identifier id="bookid">urn:uuid:${d.bookId}-fanyue</dc:identifier>
+<dc:title>${d.name.replace("<", "&lt;")}</dc:title><dc:creator>${d.author.replace("<", "&lt;")}</dc:creator>
+<dc:language>zh-CN</dc:language></metadata>
+<manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+<item id="css" href="style.css" media-type="text/css"/>
+$items</manifest><spine>
+$files</spine></package>""")
+    }
+    "已导出 EPUB：Download/Android/data/${ctx.packageName}/files/Download/番阅/${out.name}（${cached.size} 章）"
 }
