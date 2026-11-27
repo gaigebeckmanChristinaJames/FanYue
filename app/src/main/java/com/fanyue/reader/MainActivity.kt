@@ -178,14 +178,17 @@ fun AppRoot(prefs: Prefs) {
                             busy = "下载中 ${i + 1}/$total（${((i * 100) / total)}%）"
                             val f = Store.chapterFile(ctx, d.bookId, ch.id)
                             if (f.exists() && f.length() > 100) { ok++; continue }
-                            var c: ChapterContent? = null
-                            repeat(2) { attempt -> if (c == null) { c = runCatching { Fanqie.chapter(ch.id) }.getOrNull() } }
-                            if (c == null) continue
+                            var content: ChapterContent? = null
+                            repeat(2) {
+                                if (content == null) content = runCatching { Fanqie.chapter(ch.id) }.getOrNull()
+                            }
+                            val cc = content ?: continue
                             ok++
-                            withContext(Dispatchers.IO) { f.writeText(c.html) }
-                            if (c.fontUrl != null) {
+                            withContext(Dispatchers.IO) { f.writeText(cc.html) }
+                            val fu = cc.fontUrl
+                            if (fu != null) {
                                 val ff = File(Store.bookDir(ctx, d.bookId), "font.txt")
-                                if (!ff.exists()) withContext(Dispatchers.IO) { ff.writeText(c.fontUrl) }
+                                if (!ff.exists()) withContext(Dispatchers.IO) { ff.writeText(fu) }
                             }
                         }
                         busy = null
