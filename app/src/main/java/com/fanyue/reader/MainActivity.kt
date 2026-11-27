@@ -1,0 +1,524 @@
+package com.fanyue.reader
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.os.Bundle
+import android.view.ViewGroup
+import android.webkit.WebView
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import coil.compose.AsyncImage
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.jsoup.Jsoup
+import java.io.File
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val prefs = Prefs(this)
+        setContent {
+            FanYueTheme(prefs.dark) { AppRoot(prefs) }
+        }
+    }
+}
+
+@Composable
+fun FanYueTheme(dark: Boolean, content: @Composable () -> Unit) {
+    val colors = if (dark) darkColorScheme(
+        primary = Color(0xFF9FC6FF), background = Color(0xFF101114), surface = Color(0xFF17191E)
+    ) else lightColorScheme(
+        primary = Color(0xFF2F6BD8), background = Color(0xFFF7F8FA), surface = Color(0xFFFFFFFF)
+    )
+    MaterialTheme(colorScheme = colors, content = content)
+}
+
+private data class UiState(
+    val tab: Int = 0,
+    val detail: BookDetail? = null,
+    val readerBook: ShelfBook? = null,
+    val readerIndex: Int = 0,
+    val toast: String? = null
+)
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun AppRoot(prefs: Prefs) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var state by remember { mutableStateOf(UiState()) }
+    val shelf = remember { mutableStateListOf<ShelfBook>().also { it.addAll(Store.load(ctx)) } }
+    var busy by remember { mutableStateOf<String?>(null) }
+    var searchQuery by remember { mutableStateOf("") }
+    var results by remember { mutableStateOf<List<SearchItem>>(emptyList()) }
+    var searched by remember { mutableStateOf(false) }
+
+    fun toast(msg: String) { state = state.copy(toast = msg) }
+
+    fun addToShelf(d: BookDetail) {
+        val existing = shelf.indexOfFirst { it.bookId == d.bookId }
+        val item = ShelfBook(d.bookId, d.name, d.author, d.cover, d.intro, d.chapters.size, 0, d.chapters)
+        if (existing >= 0) shelf[existing] = shelf[existing].copy(chapters = d.chapters, chapterCount = d.chapters.size)
+        else shelf.add(0, item)
+        Store.save(ctx, shelf)
+    }
+
+    // 阅读器打开时进入全屏阅读界面
+    val rb = state.readerBook
+    if (rb != null) {
+        ReaderScreen(
+            book = rb, index = state.readerIndex, prefs = prefs,
+            onIndex = { i -> state = state.copy(readerIndex = i.coerceIn(0, rb.chapters.lastIndex)) },
+            onBack = { state = state.copy(readerBook = null) },
+            onSaveProgress = { i -> Store.save(ctx, shelf) },
+            toast = ::toast
+        )
+        ToastHost(state.toast) { state = state.copy(toast = null) }
+        return
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(title = {
+                Column {
+                    Text(if (state.detail == null) "番阅" else state.detail!!.name, fontWeight = FontWeight.SemiBold)
+                    if (state.detail == null) Text("番茄书库 · 搜索下载阅读", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }, navigationIcon = {
+                if (state.detail != null) IconButton(onClick = { state = state.copy(detail = null) }) {
+                    Icon(Icons.Filled.ArrowBack, "返回")
+                }
+            }, actions = {
+                if (state.detail != null) {
+                    IconButton(onClick = {
+                        val d = state.detail!!
+                        addToShelf(d); toast("已加入书架")
+                    }) { Icon(Icons.Filled.BookmarkAdd, "收藏") }
+                }
+            })
+        },
+        bottomBar = {
+            if (state.detail == null) NavigationBar {
+                val items = listOf(
+                    Triple("书架", Icons.Filled.MenuBook, 0),
+                    Triple("搜索", Icons.Filled.Search, 1),
+                    Triple("排行", Icons.Filled.LocalFireDepartment, 2),
+                    Triple("我的", Icons.Filled.Person, 3)
+                )
+                items.forEach { (label, icon, idx) ->
+                    NavigationBarItem(
+                        selected = state.tab == idx,
+                        onClick = { state = state.copy(tab = idx) },
+                        icon = { Icon(icon, label) },
+                        label = { Text(label) }
+                    )
+                }
+            }
+        }
+    ) { padding ->
+        Box(Modifier.padding(padding).fillMaxSize()) {
+            val d = state.detail
+            if (d != null) {
+                DetailScreen(d, busy, onOpen = { i ->
+                    if (shelf.none { it.bookId == d.bookId }) addToShelf(d)
+                    val sb = shelf.first { it.bookId == d.bookId }
+                    state = state.copy(readerBook = sb, readerIndex = i)
+                }, onAdd = { addToShelf(d); toast("已加入书架") }, onDownloadAll = {
+                    scope.launch {
+                        addToShelf(d)
+                        val total = d.chapters.size
+                        for ((i, ch) in d.chapters.withIndex()) {
+                            busy = "下载中 ${i + 1}/$total"
+                            val f = Store.chapterFile(ctx, d.bookId, ch.id)
+                            if (f.exists() && f.length() > 100) continue
+                            val c = runCatching { Fanqie.chapter(ch.id) }.getOrNull() ?: continue
+                            withContext(Dispatchers.IO) { f.writeText(c.html) }
+                            if (c.fontUrl != null) {
+                                val ff = File(Store.bookDir(ctx, d.bookId), "font.txt")
+                                if (!ff.exists()) withContext(Dispatchers.IO) { ff.writeText(c.fontUrl) }
+                            }
+                        }
+                        busy = null
+                        toast("已缓存 $total 章到本机")
+                    }
+                })
+            } else when (state.tab) {
+                0 -> LibraryScreen(shelf, onOpen = { b ->
+                    state = state.copy(readerBook = b, readerIndex = b.lastChapter)
+                }, onRemove = { b ->
+                    shelf.remove(b); Store.save(ctx, shelf); toast("已移出书架")
+                })
+                1 -> SearchScreen(searchQuery, { searchQuery = it }, results, searched, busy, onSearch = {
+                    scope.launch {
+                        busy = "搜索中"
+                        results = runCatching { Fanqie.search(searchQuery) }.getOrDefault(emptyList())
+                        searched = true; busy = null
+                    }
+                }, onOpen = { item ->
+                    scope.launch {
+                        busy = "读取详情"
+                        val d = runCatching { Fanqie.detail(item.bookId) }.getOrNull()
+                        busy = null
+                        if (d != null) state = state.copy(detail = d) else toast("详情读取失败，检查网络")
+                    }
+                })
+                2 -> RankScreen(busy, onOpen = { id ->
+                    scope.launch {
+                        busy = "读取详情"
+                        val d = runCatching { Fanqie.detail(id) }.getOrNull()
+                        busy = null
+                        if (d != null) state = state.copy(detail = d) else toast("详情读取失败")
+                    }
+                }, setBusy = { busy = it })
+                3 -> MineScreen(prefs, ctx, ::toast, { shelf.clear(); Store.save(ctx, shelf); toast("书架已清空") })
+            }
+            if (busy != null) {
+                Surface(Modifier.align(Alignment.BottomCenter).padding(16.dp), shape = RoundedCornerShape(24.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer) {
+                    Row(Modifier.padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(10.dp)); Text(busy!!)
+                    }
+                }
+            }
+            ToastHost(state.toast) { state = state.copy(toast = null) }
+        }
+    }
+}
+
+@Composable
+fun ToastHost(msg: String?, clear: () -> Unit) {
+    if (msg == null) return
+    LaunchedEffect(msg) { kotlinx.coroutines.delay(1800); clear() }
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.BottomCenter) {
+        Surface(Modifier.padding(bottom = 84.dp), shape = RoundedCornerShape(18.dp), color = MaterialTheme.colorScheme.inverseSurface) {
+            Text(msg, Modifier.padding(horizontal = 16.dp, vertical = 10.dp), color = MaterialTheme.colorScheme.inverseOnSurface)
+        }
+    }
+}
+
+@Composable
+fun LibraryScreen(shelf: List<ShelfBook>, onOpen: (ShelfBook) -> Unit, onRemove: (ShelfBook) -> Unit) {
+    if (shelf.isEmpty()) {
+        EmptyHint(Icons.Filled.MenuBook, "书架还是空的", "去「搜索」里找一本，或粘贴书籍链接")
+        return
+    }
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        items(shelf, key = { it.bookId }) { b ->
+            BookCard(b.name, b.author, b.cover, b.intro, "${b.chapterCount} 章", onClick = { onOpen(b) }, onLong = { onRemove(b) })
+        }
+    }
+}
+
+@Composable
+fun BookCard(name: String, author: String, cover: String, intro: String, tag: String, onClick: () -> Unit, onLong: () -> Unit = {}) {
+    Card(shape = RoundedCornerShape(20.dp), modifier = Modifier.fillMaxWidth().clickable(onClick = onClick)) {
+        Row(Modifier.padding(12.dp)) {
+            Box(Modifier.size(64.dp, 88.dp).clip(RoundedCornerShape(12.dp)).background(MaterialTheme.colorScheme.surfaceVariant)) {
+                if (cover.isNotBlank()) AsyncImage(model = cover, contentDescription = name, modifier = Modifier.fillMaxSize())
+            }
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(name, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(author, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                Spacer(Modifier.height(6.dp))
+                Text(intro.replace("\n", " "), fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.height(6.dp))
+                AssistChip(onClick = onClick, label = { Text(tag, fontSize = 11.sp) })
+            }
+        }
+    }
+}
+
+@Composable
+fun EmptyHint(icon: androidx.compose.ui.graphics.vector.ImageVector, title: String, sub: String) {
+    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
+        Icon(icon, null, Modifier.size(64.dp), tint = MaterialTheme.colorScheme.outline)
+        Spacer(Modifier.height(12.dp))
+        Text(title, fontWeight = FontWeight.SemiBold)
+        Text(sub, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+@Composable
+fun SearchScreen(q: String, onQ: (String) -> Unit, results: List<SearchItem>, searched: Boolean, busy: String?, onSearch: () -> Unit, onOpen: (SearchItem) -> Unit) {
+    Column(Modifier.fillMaxSize().padding(12.dp)) {
+        OutlinedTextField(
+            value = q, onValueChange = onQ, singleLine = true, modifier = Modifier.fillMaxWidth(),
+            placeholder = { Text("书名 / 作者，或粘贴书籍链接") },
+            leadingIcon = { Icon(Icons.Filled.Search, null) },
+            shape = RoundedCornerShape(16.dp)
+        )
+        Spacer(Modifier.height(8.dp))
+        Button(onClick = onSearch, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp), enabled = q.isNotBlank()) {
+            Text(if (busy == "搜索中") "搜索中…" else "搜索")
+        }
+        Spacer(Modifier.height(10.dp))
+        if (results.isNotEmpty()) {
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                items(results) { r ->
+                    BookCard(r.name, r.author, r.cover, r.intro, r.bookId, onClick = { onOpen(r) })
+                }
+            }
+        } else if (searched) {
+            EmptyHint(Icons.Filled.SearchOff, "没有结果", "换个关键词，或直接粘贴 fanqienovel.com/page/xxxx 的链接")
+        }
+    }
+}
+
+@Composable
+fun RankScreen(busy: String?, onOpen: (String) -> Unit, setBusy: (String?) -> Unit) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var list by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) } // id to title
+    var err by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(Unit) {
+        setBusy("加载排行")
+        val ids = runCatching {
+            val urls = listOf(
+                "https://fanqienovel.com/api/rank/category/list?category_id=1&gender=1&rank_mold=2&limit=20&offset=0",
+                "https://fanqienovel.com/api/rank/recommend/list?type=2&limit=20&offset=0"
+            )
+            var out: List<Pair<String, String>> = emptyList()
+            for (u in urls) {
+                val body = Fanqie.get(u)
+                if (body.isBlank()) continue
+                val json = org.json.JSONObject(body)
+                val arr = json.optJSONObject("data")?.optJSONArray("book_list")
+                    ?: json.optJSONObject("data")?.optJSONArray("book_list_data")
+                if (arr != null && arr.length() > 0) {
+                    val l = ArrayList<Pair<String, String>>()
+                    for (i in 0 until arr.length()) {
+                        val o = arr.getJSONObject(i)
+                        val id = o.optString("book_id").ifBlank { o.optString("bookId") }
+                        val name = o.optString("book_name").ifBlank { o.optString("bookName") }
+                        if (id.isNotBlank()) l.add(id to name)
+                    }
+                    out = l; break
+                }
+            }
+            out
+        }.getOrDefault(emptyList())
+        list = ids
+        if (ids.isEmpty()) err = "排行接口没有返回数据（接口可能需要登录或已调整）"
+        setBusy(null)
+    }
+    if (list.isEmpty()) {
+        Column(Modifier.fillMaxSize().padding(20.dp), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
+            Icon(Icons.Filled.LocalFireDepartment, null, Modifier.size(56.dp), tint = MaterialTheme.colorScheme.outline)
+            Spacer(Modifier.height(10.dp))
+            Text(err ?: "加载中…", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Spacer(Modifier.height(14.dp))
+            OutlinedButton(onClick = {
+                scope.launch {
+                    setBusy("加载排行")
+                    list = runCatching { Fanqie.search("热门") }.getOrDefault(emptyList()).map { it.bookId to it.name }
+                    setBusy(null)
+                    if (list.isEmpty()) err = "仍然没有数据，去「我的-网络自检」看看"
+                }
+            }) { Text("换成本地搜索兜底") }
+        }
+        return
+    }
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        itemsIndexed(list) { i, p ->
+            Card(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth().clickable { onOpen(p.first) }) {
+                Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("${i + 1}", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                    Spacer(Modifier.width(12.dp))
+                    Text(p.second.ifBlank { p.first }, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun MineScreen(prefs: Prefs, ctx: Context, toast: (String) -> Unit, onClear: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    var font by remember { mutableStateOf(prefs.fontSize) }
+    var dark by remember { mutableStateOf(prefs.dark) }
+    var diag by remember { mutableStateOf<String?>(null) }
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
+        Text("阅读设置", fontWeight = FontWeight.SemiBold)
+        Spacer(Modifier.height(8.dp))
+        Text("字号 $font", fontSize = 13.sp)
+        Slider(value = font.toFloat(), onValueChange = { font = it.toInt(); prefs.fontSize = it.toInt() }, valueRange = 12f..34f)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("深色模式", Modifier.weight(1f))
+            Switch(checked = dark, onCheckedChange = { dark = it; prefs.dark = it })
+        }
+        Spacer(Modifier.height(16.dp))
+        Text("诊断", fontWeight = FontWeight.SemiBold)
+        Spacer(Modifier.height(8.dp))
+        Button(onClick = {
+            scope.launch { diag = "检测中…"; diag = Fanqie.diagnose(ctx) }
+        }, shape = RoundedCornerShape(14.dp)) { Text("网络自检") }
+        if (diag != null) {
+            Surface(Modifier.fillMaxWidth().padding(top = 10.dp), shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surfaceVariant) {
+                Text(diag!!, Modifier.padding(12.dp), fontSize = 12.sp)
+            }
+        }
+        Spacer(Modifier.height(16.dp))
+        Text("书架", fontWeight = FontWeight.SemiBold)
+        Spacer(Modifier.height(8.dp))
+        OutlinedButton(onClick = onClear) { Text("清空书架") }
+        Spacer(Modifier.height(20.dp))
+        Text("关于", fontWeight = FontWeight.SemiBold)
+        Text("番阅 1.0.2 · UI 参考 轻小说文库 2.0，数据来自番茄小说网页公开页面。仅用于个人备份阅读，请遵守平台条款。",
+            fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+@Composable
+fun DetailScreen(d: BookDetail, busy: String?, onOpen: (Int) -> Unit, onAdd: () -> Unit, onDownloadAll: () -> Unit) {
+    Column(Modifier.fillMaxSize()) {
+        Row(Modifier.padding(16.dp)) {
+            Box(Modifier.size(92.dp, 128.dp).clip(RoundedCornerShape(14.dp)).background(MaterialTheme.colorScheme.surfaceVariant)) {
+                if (d.cover.isNotBlank()) AsyncImage(model = d.cover, contentDescription = d.name, modifier = Modifier.fillMaxSize())
+            }
+            Spacer(Modifier.width(14.dp))
+            Column(Modifier.weight(1f)) {
+                Text(d.name, fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(d.author, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.height(6.dp))
+                Text("共 ${d.chapters.size} 章", fontSize = 12.sp)
+                Spacer(Modifier.height(8.dp))
+                Row {
+                    Button(onClick = { if (d.chapters.isNotEmpty()) onOpen(0) }, shape = RoundedCornerShape(12.dp)) { Text("开始阅读") }
+                    Spacer(Modifier.width(8.dp))
+                    OutlinedButton(onClick = onAdd, shape = RoundedCornerShape(12.dp)) { Text("加入书架") }
+                }
+            }
+        }
+        Text(d.intro.replace("\\n", "\n"), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 16.dp), maxLines = 5, overflow = TextOverflow.Ellipsis)
+        Spacer(Modifier.height(10.dp))
+        Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("目录", fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+            TextButton(onClick = onDownloadAll, enabled = busy == null) { Text(if (busy == null) "缓存全书" else busy) }
+        }
+        HorizontalDivider()
+        LazyColumn(Modifier.weight(1f)) {
+            itemsIndexed(d.chapters) { i, c ->
+                Row(Modifier.fillMaxWidth().clickable { onOpen(i) }.padding(horizontal = 16.dp, vertical = 12.dp)) {
+                    Text(c.title, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 14.sp)
+                }
+                HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
+            }
+        }
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+fun ReaderScreen(book: ShelfBook, index: Int, prefs: Prefs, onIndex: (Int) -> Unit, onBack: () -> Unit, onSaveProgress: (Int) -> Unit, toast: (String) -> Unit) {
+    val ctx = LocalContext.current
+    val idx = index
+    var html by remember { mutableStateOf<String?>(null) }
+    var fontUrl by remember { mutableStateOf<String?>(null) }
+    var err by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(idx) {
+        html = null; err = null
+        if (book.chapters.isEmpty()) { err = "这本书还没有目录"; return@LaunchedEffect }
+        val ch = book.chapters[idx.coerceIn(0, book.chapters.lastIndex)]
+        val cached = Store.chapterFile(ctx, book.bookId, ch.id)
+        if (cached.exists() && cached.length() > 100) {
+            html = cached.readText()
+            fontUrl = runCatching { File(Store.bookDir(ctx, book.bookId), "font.txt").readText() }.getOrNull()
+        } else {
+            val c = runCatching { Fanqie.chapter(ch.id) }.getOrNull()
+            if (c == null) err = "正文加载失败，检查网络" else {
+                html = c.html; fontUrl = c.fontUrl
+                runCatching { cached.writeText(c.html) }
+                if (c.fontUrl != null) runCatching { File(Store.bookDir(ctx, book.bookId), "font.txt").writeText(c.fontUrl) }
+            }
+        }
+    }
+
+    Scaffold(topBar = {
+        TopAppBar(title = {
+            Column {
+                Text(book.name, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                Text(book.chapters.getOrNull(idx)?.title ?: "", fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }, navigationIcon = { IconButton(onClick = { onSaveProgress(idx); onBack() }) { Icon(Icons.Filled.ArrowBack, "返回") } },
+            actions = {
+                IconButton(onClick = { onIndex(idx - 1) }, enabled = idx > 0) { Icon(Icons.Filled.ChevronLeft, "上一章") }
+                IconButton(onClick = { onIndex(idx + 1) }, enabled = idx < book.chapters.lastIndex) { Icon(Icons.Filled.ChevronRight, "下一章") }
+            })
+    }, bottomBar = {
+        Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).padding(horizontal = 16.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("${idx + 1}/${book.chapters.size}", fontSize = 12.sp)
+            var fs by remember { mutableStateOf(prefs.fontSize.toFloat()) }
+            Slider(value = fs, onValueChange = { fs = it; prefs.fontSize = it.toInt() }, valueRange = 12f..30f, modifier = Modifier.weight(1f).padding(horizontal = 12.dp))
+        }
+    }) { pad ->
+        Box(Modifier.padding(pad).fillMaxSize()) {
+            val content = html
+            if (content == null) {
+                if (err != null) EmptyHint(Icons.Filled.CloudOff, "加载失败", err!!)
+                else Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
+                    CircularProgressIndicator(); Spacer(Modifier.height(10.dp)); Text("正在取正文…", fontSize = 12.sp)
+                }
+            } else {
+                AndroidView(factory = { c ->
+                    WebView(c).apply {
+                        layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                        setBackgroundColor(0)
+                        settings.javaScriptEnabled = false
+                        settings.textZoom = 100
+                    }
+                }, update = { wv ->
+                    val dark = prefs.dark
+                    val fg = if (dark) "#E7E9EE" else "#20242B"
+                    val bg = if (dark) "#101114" else "#FCFCFD"
+                    val face = if (fontUrl != null) "@font-face{font-family:FP;src:url('${fontUrl}') format('woff2');} body{font-family:FP,serif;}" else "body{font-family:serif;}"
+                    val css = """
+                        <style>$face
+                        body{color:$fg;background:$bg;font-size:${prefs.fontSize}px;line-height:${prefs.lineHeight};
+                        margin:0;padding:16px 18px 80px 18px;word-wrap:break-word;}
+                        p{margin:0 0 0.9em 0;text-indent:2em;}
+                        img{max-width:100%;height:auto;}
+                        </style>
+                    """.trimIndent()
+                    wv.loadDataWithBaseURL("https://fanqienovel.com/", css + content, "text/html", "utf-8", null)
+                })
+                // 上下滚动到底自动下一章
+                Row(Modifier.align(Alignment.BottomEnd).padding(16.dp)) {
+                    if (idx > 0) FilledIconButton(onClick = { onIndex(idx - 1) }) { Icon(Icons.Filled.NavigateBefore, null) }
+                    Spacer(Modifier.width(8.dp))
+                    if (idx < book.chapters.lastIndex) FilledIconButton(onClick = { onIndex(idx + 1) }) { Icon(Icons.Filled.NavigateNext, null) }
+                }
+            }
+        }
+    }
+}
