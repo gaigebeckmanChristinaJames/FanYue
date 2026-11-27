@@ -438,6 +438,7 @@ fun DetailScreen(d: BookDetail, busy: String?, onOpen: (Int) -> Unit, onAdd: () 
 }
 
 @SuppressLint("SetJavaScriptEnabled")
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ReaderScreen(book: ShelfBook, index: Int, prefs: Prefs, onIndex: (Int) -> Unit, onBack: () -> Unit, onSaveProgress: (Int) -> Unit, toast: (String) -> Unit) {
     val ctx = LocalContext.current
