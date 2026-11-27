@@ -10,6 +10,7 @@ import androidx.activity.compose.setContent
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -293,9 +294,11 @@ fun LibraryScreen(shelf: List<ShelfBook>, onOpen: (ShelfBook) -> Unit, onRemove:
     }
 }
 
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
-fun BookCard(name: String, author: String, cover: String, intro: String, tag: String, onClick: () -> Unit, modifier: Modifier = Modifier.fillMaxWidth()) {
-    Card(shape = RoundedCornerShape(20.dp), modifier = modifier.clickable(onClick = onClick)) {
+fun BookCard(name: String, author: String, cover: String, intro: String, tag: String, onClick: () -> Unit,
+             modifier: Modifier = Modifier.fillMaxWidth(), onLong: (() -> Unit)? = null) {
+    Card(shape = RoundedCornerShape(20.dp), modifier = modifier.combinedClickable(onClick = onClick, onLongClick = onLong)) {
         Row(Modifier.padding(12.dp)) {
             Box(Modifier.size(64.dp, 88.dp).clip(RoundedCornerShape(12.dp)).background(MaterialTheme.colorScheme.surfaceVariant)) {
                 if (cover.isNotBlank()) AsyncImage(model = cover, contentDescription = name, modifier = Modifier.fillMaxSize())
