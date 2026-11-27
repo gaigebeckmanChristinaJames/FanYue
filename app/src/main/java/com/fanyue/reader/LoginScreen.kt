@@ -43,8 +43,10 @@ fun LoginScreen(onBack: () -> Unit, onSaved: (String) -> Unit) {
             actions = {
                 IconButton(onClick = {
                     val cm = CookieManager.getInstance()
-                    val domain = "https://$host"
-                    val c = cm.getCookie(domain).orEmpty()
+                    val merged = mergeCookies(cm, listOf(
+                        "https://$host", "https://fanqienovel.com", "https://passport.snssdk.com", "https://snssdk.com"
+                    ))
+                    val c = merged
                     if (c.isBlank()) {
                         msg = "还没登录：页面上先完成手机号/抖音登录，再点这里"
                     } else {
@@ -69,7 +71,7 @@ fun LoginScreen(onBack: () -> Unit, onSaved: (String) -> Unit) {
                             }
                         }
                     }
-                    loadUrl("https://fanqienovel.com/")
+                    loadUrl(LOGIN_URL)
                 }
             }, modifier = Modifier.fillMaxSize())
             if (msg != null) {
@@ -82,6 +84,25 @@ fun LoginScreen(onBack: () -> Unit, onSaved: (String) -> Unit) {
             }
         }
     }
+}
+
+private const val LOGIN_URL = "https://passport.snssdk.com/passport/login/?aid=1967&service=https%3A%2F%2Ffanqienovel.com%2F"
+
+/** 把多个域下的 Cookie 按 name 去重合并成一条 Cookie 头 */
+private fun mergeCookies(cm: CookieManager, urls: List<String>): String {
+    val map = LinkedHashMap<String, String>()
+    for (u in urls) {
+        val raw = runCatching { cm.getCookie(u) }.getOrNull().orEmpty()
+        if (raw.isBlank()) continue
+        for (part in raw.split(";")) {
+            val kv = part.trim()
+            if (kv.isEmpty()) continue
+            val name = kv.substringBefore("=").trim()
+            if (name.isBlank()) continue
+            map[name] = kv
+        }
+    }
+    return map.values.joinToString("; ")
 }
 
 /** 退出登录：清 Cookie */

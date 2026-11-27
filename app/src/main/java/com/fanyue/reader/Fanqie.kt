@@ -161,6 +161,60 @@ object Fanqie {
         return out
     }
 
+    data class RankBook(
+        val bookId: String, val name: String, val author: String, val cover: String,
+        val score: String, val category: String, val words: String, val chapters: Int
+    )
+
+    /** 书城榜单：/reading/bookapi/bookmall/tab/v → 推荐 tab → 排行榜 cell → 4 个子榜 */
+    suspend fun ranks(): List<Pair<String, List<RankBook>>> {
+        val body = apiGet("$APP_BASE/reading/bookapi/bookmall/tab/v?aid=1967&version_code=9050&version_name=9.0.5")
+        if (body.isBlank()) return emptyList()
+        return runCatching {
+            val root = JSONObject(body).optJSONObject("data") ?: return emptyList()
+            val tabs = root.optJSONArray("tab_item") ?: return emptyList()
+            val out = ArrayList<Pair<String, List<RankBook>>>()
+            for (t in 0 until tabs.length()) {
+                val cells = tabs.getJSONObject(t).optJSONArray("cell_data") ?: continue
+                for (ci in 0 until cells.length()) {
+                    val cell = cells.getJSONObject(ci)
+                    if (cell.optString("cell_name") != "排行榜") continue
+                    val subs = cell.optJSONArray("cell_data") ?: continue
+                    for (si in 0 until subs.length()) {
+                        val sub = subs.getJSONObject(si)
+                        val books = sub.optJSONArray("book_data") ?: continue
+                        val list = ArrayList<RankBook>()
+                        for (bi in 0 until books.length()) {
+                            val b = books.getJSONObject(bi)
+                            val id = b.optString("book_id")
+                            if (id.isBlank()) continue
+                            list.add(
+                                RankBook(
+                                    id,
+                                    b.optString("book_name"),
+                                    b.optString("author"),
+                                    b.optString("thumb_url"),
+                                    b.optString("score"),
+                                    b.optString("category"),
+                                    formatWordCount(b.optLong("word_number")),
+                                    b.optInt("chapter_number")
+                                )
+                            )
+                        }
+                        if (list.isNotEmpty()) out.add(sub.optString("cell_name") to list)
+                    }
+                }
+            }
+            out
+        }.getOrDefault(emptyList())
+    }
+
+    private fun formatWordCount(n: Long): String = when {
+        n <= 0 -> ""
+        n >= 10000 -> String.format("%.1f 万字", n / 10000.0)
+        else -> "$n 字"
+    }
+
     /** 书籍详情 + 目录：抓 /page/<id> 页面 */
     suspend fun detail(bookId: String): BookDetail {
         val html = get("https://fanqienovel.com/page/$bookId")
@@ -226,6 +280,8 @@ object Fanqie {
         } else body
         return ChapterContent(finalBody, fontUrl, locked)
     }
+
+    fun hasObfuscation(html: String): Boolean = html.any { it.code in 0xE000..0xF8FF }
 
     private fun unescapeJson(s: String): String {
         val sb = StringBuilder()

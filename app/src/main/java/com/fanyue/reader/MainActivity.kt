@@ -194,10 +194,16 @@ fun AppRoot(prefs: Prefs) {
                         busy = null
                         toast("已缓存 $ok/$total 章到本机")
                     }
-                }, onExport = { epub ->
+                }, onExport = { fmt ->
                     scope.launch {
                         busy = "导出中"
-                        val r = runCatching { if (epub) exportEpub(ctx, d) else exportBook(ctx, d) }.getOrNull()
+                        val r = runCatching {
+                            when (fmt) {
+                                "epub" -> exportEpub(ctx, d)
+                                "txt" -> exportTxt(ctx, d)
+                                else -> exportBook(ctx, d)
+                            }
+                        }.getOrNull()
                         busy = null
                         toast(r ?: "导出失败：先缓存几章再导出")
                     }
@@ -230,7 +236,7 @@ fun AppRoot(prefs: Prefs) {
                         if (d != null) state = state.copy(detail = d) else toast("详情读取失败，检查网络")
                     }
                 })
-                2 -> RankScreen(busy, onOpen = { id ->
+                2 -> RankScreen(onOpen = { id ->
                     scope.launch {
                         busy = "读取详情"
                         val d = runCatching { Fanqie.detail(id) }.getOrNull()
@@ -288,8 +294,8 @@ fun LibraryScreen(shelf: List<ShelfBook>, onOpen: (ShelfBook) -> Unit, onRemove:
 }
 
 @Composable
-fun BookCard(name: String, author: String, cover: String, intro: String, tag: String, onClick: () -> Unit, onLong: () -> Unit = {}) {
-    Card(shape = RoundedCornerShape(20.dp), modifier = Modifier.fillMaxWidth().clickable(onClick = onClick)) {
+fun BookCard(name: String, author: String, cover: String, intro: String, tag: String, onClick: () -> Unit, modifier: Modifier = Modifier.fillMaxWidth()) {
+    Card(shape = RoundedCornerShape(20.dp), modifier = modifier.clickable(onClick = onClick)) {
         Row(Modifier.padding(12.dp)) {
             Box(Modifier.size(64.dp, 88.dp).clip(RoundedCornerShape(12.dp)).background(MaterialTheme.colorScheme.surfaceVariant)) {
                 if (cover.isNotBlank()) AsyncImage(model = cover, contentDescription = name, modifier = Modifier.fillMaxSize())
@@ -345,67 +351,53 @@ fun SearchScreen(q: String, onQ: (String) -> Unit, results: List<SearchItem>, se
 }
 
 @Composable
-fun RankScreen(busy: String?, onOpen: (String) -> Unit, setBusy: (String?) -> Unit) {
-    val ctx = LocalContext.current
+fun RankScreen(onOpen: (String) -> Unit, setBusy: (String?) -> Unit) {
     val scope = rememberCoroutineScope()
-    var list by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) } // id to title
+    var groups by remember { mutableStateOf<List<Pair<String, List<Fanqie.RankBook>>>>(emptyList()) }
+    var sel by remember { mutableStateOf(0) }
     var err by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(Unit) {
-        setBusy("加载排行")
-        val ids = runCatching {
-            val urls = listOf(
-                "https://fanqienovel.com/api/rank/category/list?category_id=1&gender=1&rank_mold=2&limit=20&offset=0",
-                "https://fanqienovel.com/api/rank/recommend/list?type=2&limit=20&offset=0"
-            )
-            var out: List<Pair<String, String>> = emptyList()
-            for (u in urls) {
-                val body = Fanqie.get(u)
-                if (body.isBlank()) continue
-                val json = org.json.JSONObject(body)
-                val arr = json.optJSONObject("data")?.optJSONArray("book_list")
-                    ?: json.optJSONObject("data")?.optJSONArray("book_list_data")
-                if (arr != null && arr.length() > 0) {
-                    val l = ArrayList<Pair<String, String>>()
-                    for (i in 0 until arr.length()) {
-                        val o = arr.getJSONObject(i)
-                        val id = o.optString("book_id").ifBlank { o.optString("bookId") }
-                        val name = o.optString("book_name").ifBlank { o.optString("bookName") }
-                        if (id.isNotBlank()) l.add(id to name)
-                    }
-                    out = l; break
+
+    fun load() {
+        scope.launch {
+            setBusy("加载榜单")
+            groups = runCatching { Fanqie.ranks() }.getOrDefault(emptyList())
+            setBusy(null)
+            sel = 0
+            err = if (groups.isEmpty()) "榜单接口没有返回数据" else null
+        }
+    }
+    LaunchedEffect(Unit) { load() }
+
+    Column(Modifier.fillMaxSize()) {
+        if (groups.isNotEmpty()) {
+            ScrollableTabRow(selectedTabIndex = sel.coerceIn(0, groups.lastIndex), edgePadding = 12.dp) {
+                groups.forEachIndexed { i, g ->
+                    Tab(selected = sel == i, onClick = { sel = i }, text = { Text(g.first.ifBlank { "榜 ${i + 1}" }) })
                 }
             }
-            out
-        }.getOrDefault(emptyList())
-        list = ids
-        if (ids.isEmpty()) err = "排行接口没有返回数据（接口可能需要登录或已调整）"
-        setBusy(null)
-    }
-    if (list.isEmpty()) {
-        Column(Modifier.fillMaxSize().padding(20.dp), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
-            Icon(Icons.Filled.LocalFireDepartment, null, Modifier.size(56.dp), tint = MaterialTheme.colorScheme.outline)
-            Spacer(Modifier.height(10.dp))
-            Text(err ?: "加载中…", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Spacer(Modifier.height(14.dp))
-            OutlinedButton(onClick = {
-                scope.launch {
-                    setBusy("加载排行")
-                    list = runCatching { Fanqie.search("热门") }.getOrDefault(emptyList()).map { it.bookId to it.name }
-                    setBusy(null)
-                    if (list.isEmpty()) err = "仍然没有数据，去「我的-网络自检」看看"
+            LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                val books = groups.getOrNull(sel)?.second.orEmpty()
+                itemsIndexed(books) { i, b ->
+                    Row(Modifier.fillMaxWidth().clickable { onOpen(b.bookId) }) {
+                        Text("${i + 1}", Modifier.width(28.dp), fontWeight = FontWeight.Bold,
+                            color = if (i < 3) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.outline)
+                        BookCard(
+                            name = b.name, author = b.author, cover = b.cover,
+                            intro = listOfNotNull(b.category, b.score.takeIf { it.isNotBlank() && it != "0" }?.let { "★$it" }, b.words,
+                                b.chapters.takeIf { it > 0 }?.let { "$it 章" }).joinToString(" · "),
+                            tag = b.category.ifBlank { "榜单" },
+                            onClick = { onOpen(b.bookId) }, modifier = Modifier.weight(1f)
+                        )
+                    }
                 }
-            }) { Text("换成本地搜索兜底") }
-        }
-        return
-    }
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        itemsIndexed(list) { i, p ->
-            Card(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth().clickable { onOpen(p.first) }) {
-                Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text("${i + 1}", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
-                    Spacer(Modifier.width(12.dp))
-                    Text(p.second.ifBlank { p.first }, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
+            }
+        } else {
+            Column(Modifier.fillMaxSize().padding(20.dp), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
+                Icon(Icons.Filled.LocalFireDepartment, null, Modifier.size(56.dp), tint = MaterialTheme.colorScheme.outline)
+                Spacer(Modifier.height(10.dp))
+                Text(err ?: "加载榜单…", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.height(14.dp))
+                Button(onClick = { load() }, shape = RoundedCornerShape(12.dp)) { Text("重试") }
             }
         }
     }
@@ -465,14 +457,25 @@ fun MineScreen(prefs: Prefs, ctx: Context, toast: (String) -> Unit, onClear: () 
 }
 
 @Composable
-fun DetailScreen(d: BookDetail, busy: String?, onOpen: (Int) -> Unit, onAdd: () -> Unit, onDownloadAll: () -> Unit, onExport: (Boolean) -> Unit) {
+fun DetailScreen(d: BookDetail, busy: String?, onOpen: (Int) -> Unit, onAdd: () -> Unit, onDownloadAll: () -> Unit, onExport: (String) -> Unit) {
     val ctx = LocalContext.current
     var showExport by remember { mutableStateOf(false) }
     if (showExport) {
         AlertDialog(onDismissRequest = { showExport = false }, title = { Text("导出格式") },
-            text = { Text("HTML：内嵌番茄字体，任何浏览器打开字形正确。\nEPUB：适合放进阅读器，同样内嵌字体。") },
-            confirmButton = { TextButton(onClick = { showExport = false; onExport(true) }) { Text("EPUB") } },
-            dismissButton = { TextButton(onClick = { showExport = false; onExport(false) }) { Text("HTML") } })
+            text = {
+                Column {
+                    Text("HTML：内嵌番茄字体，浏览器打开字形正确", fontSize = 13.sp)
+                    Text("EPUB：放进阅读器，同样内嵌字体", fontSize = 13.sp)
+                    Text("TXT：纯文本，免费章可读；含混淆字形的会提示失败", fontSize = 13.sp)
+                }
+            },
+            confirmButton = {
+                Row {
+                    TextButton(onClick = { showExport = false; onExport("txt") }) { Text("TXT") }
+                    TextButton(onClick = { showExport = false; onExport("html") }) { Text("HTML") }
+                    TextButton(onClick = { showExport = false; onExport("epub") }) { Text("EPUB") }
+                }
+            })
     }
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.padding(16.dp)) {
@@ -696,4 +699,25 @@ $items</manifest><spine>
 $files</spine></package>""")
     }
     "已导出 EPUB：Download/Android/data/${ctx.packageName}/files/Download/番阅/${out.name}（${cached.size} 章）"
+}
+
+/** TXT 导出：只在正文里没有混淆私用区字符时可用（免费章多数仍混淆，会明确报错） */
+suspend fun exportTxt(ctx: Context, d: BookDetail): String = withContext(Dispatchers.IO) {
+    val cached = d.chapters.filter { Store.chapterFile(ctx, d.bookId, it.id).let { f -> f.exists() && f.length() > 100 } }
+    if (cached.isEmpty()) throw IllegalStateException("还没缓存章节")
+    val sb = StringBuilder()
+    sb.append(d.name).append("\n").append(d.author).append("\n\n")
+    var obf = 0
+    for (c in cached) {
+        val html = Store.chapterFile(ctx, d.bookId, c.id).readText()
+        if (Fanqie.hasObfuscation(html)) { obf++; continue }
+        sb.append(c.title).append("\n\n")
+        sb.append(Jsoup.parse(html).text().replace("\u00a0", " ")).append("\n\n")
+    }
+    if (obf > 0) throw IllegalStateException("有 $obf 章正文仍是番茄混淆字形，TXT 会乱码，改用 EPUB/HTML")
+    val outDir = File(ctx.getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS) ?: ctx.filesDir, "番阅")
+    outDir.mkdirs()
+    val out = File(outDir, d.name.replace("/", "_") + ".txt")
+    out.writeText(sb.toString())
+    "已导出 TXT：Download/番阅/${out.name}（${cached.size} 章）"
 }
